@@ -10,6 +10,7 @@
     <label>Password <input type="password" name="password" autocomplete="{{ 'current-password' if mode == 'login' else 'new-password' }}" required></label>
     {% if mode == "register" %}
     <label>Confirm password <input type="password" name="confirm_password" autocomplete="new-password" required></label>
+    <p>{{ USERNAME_RULE }} {{ PASSWORD_RULE }}</p>
     {% include "account/_security_fields.html" %}
     {% endif %}
     <button>{{ title }}</button>

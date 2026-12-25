@@ -1,15 +1,14 @@
 import os
-import secrets
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import (Flask, abort, g, jsonify, make_response, redirect, render_template, request, send_from_directory,
-                   session, url_for)
+from flask import (Flask, abort, jsonify, make_response, redirect, render_template, request, send_from_directory,
+                   url_for)
 
 import sso
-from accounts import NO_ACCOUNT, AccountError, Accounts
-from ronovo_portfolio_auth import portfolio_sso
+from ronovo_portfolio_auth import portfolio_sso, web_session
+from ronovo_portfolio_auth.accounts import PASSWORD_RULE, USERNAME_RULE, AccountError, Accounts, database
 from ronovo_portfolio_auth.security_questions import MAX_ANSWER_LENGTH, QUESTIONS
 from data import SITE
 
@@ -18,32 +17,13 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", ROOT / "data"))
 DATA_DIR.mkdir(exist_ok=True)
 CONSTRUCTION_FLAG = DATA_DIR / "construction"
 
-
-def load_secret_key() -> str:
-    key = os.environ.get("PORTFOLIO_SECRET_KEY")
-    if key:
-        return key
-    path = DATA_DIR / "secret_key"
-    if not path.exists():
-        # Readable only by the account the app runs as.
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write(secrets.token_hex(32))
-    return path.read_text().strip()
-
-
 app = Flask(__name__)
 app.url_map.strict_slashes = False
-app.config.update(
-    SECRET_KEY=load_secret_key(),
-    # Every portfolio app shares one host name and browsers don't separate cookies by port,
-    # so this login cookie needs a name of its own.
-    SESSION_COOKIE_NAME="portfolio_session",
-    SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=os.environ.get("SECURE_COOKIES") == "1",
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-)
-app.jinja_env.globals["MAX_ANSWER_LENGTH"] = MAX_ANSWER_LENGTH
-accounts = Accounts(str(DATA_DIR / "accounts.db"))
+web_session.configure(app, "portfolio", DATA_DIR)
+app.jinja_env.globals.update(csrf_token=web_session.csrf_token, MAX_ANSWER_LENGTH=MAX_ANSWER_LENGTH,
+                             PASSWORD_RULE=PASSWORD_RULE, USERNAME_RULE=USERNAME_RULE)
+accounts = Accounts(database(DATA_DIR / "accounts.db"))
+login = web_session.LoginSession(accounts)
 SSO_KEY = sso.private_key()
 APP_DOMAIN = os.environ.get("PORTFOLIO_APP_DOMAIN", "").strip()
 
@@ -172,49 +152,9 @@ def app_url(link):
     return f"http://[{host}]:{port}/" if ":" in host else f"http://{host}:{port}/"
 
 
-@app.template_global()
-def csrf_token():
-    if "csrf_token" not in session:
-        session["csrf_token"] = secrets.token_hex(16)
-    return session["csrf_token"]
-
-
-def check_csrf():
-    expected = session.get("csrf_token")
-    if not expected or not secrets.compare_digest(request.form.get("csrf_token", ""), expected):
-        abort(400)
-
-
-def current_user():
-    """The logged-in account's id, checked once per request."""
-    if "user_id" not in g:
-        g.user_id = session.get("user_id")
-        if g.user_id is not None:
-            key = accounts.session_key(g.user_id)
-            if key is None or not secrets.compare_digest(session.get("session_key", ""), key):
-                session.clear()
-                g.user_id = None
-    return g.user_id
-
-
 def account_name():
-    return session.get("username") if current_user() is not None else None
-
-
-def log_in(user_id, username):
-    session.clear()
-    session.permanent = True
-    session["user_id"] = user_id
-    session["username"] = username
-    session["session_key"] = accounts.session_key(user_id)
-    g.user_id = user_id
-
-
-def new_password():
-    password = request.form.get("password", "")
-    if password != request.form.get("confirm_password"):
-        raise AccountError("Passwords do not match")
-    return password
+    account = login.account()
+    return account and account.username
 
 
 def next_url(default="account"):
@@ -234,14 +174,13 @@ def account_form(mode):
     username = request.form.get("username", "").strip()
     question = request.form.get("question", "")
     if request.method == "POST":
-        check_csrf()
-        password = request.form.get("password", "")
+        web_session.check_csrf()
         try:
             if mode == "login":
-                user_id, username = accounts.check_login(username, password)
+                login.log_in(accounts.check_login(username, request.form.get("password", "")))
             else:
-                user_id = accounts.register(username, new_password(), question, request.form.get("answer", ""))
-            log_in(user_id, username)
+                login.log_in(accounts.register(username, web_session.new_password(), question,
+                                               request.form.get("answer", "")))
             return redirect(next_url("home" if mode == "register" else "account"))
         except AccountError as e:
             error = str(e)
@@ -252,7 +191,7 @@ def account_form(mode):
 
 @app.get("/account")
 def account():
-    if current_user() is None:
+    if login.account() is None:
         return redirect(url_for("login"))
     return render_template("account/index.html", page="account")
 
@@ -260,28 +199,25 @@ def account():
 @app.route("/account/reset", methods=["GET", "POST"])
 def reset_password():
     """Step one takes a username and shows its security question. Step two takes the answer and a new password."""
-    error = None
+    error = question = None
     username = request.form.get("username", "").strip()
     if request.method == "POST":
-        check_csrf()
-        if "answer" in request.form:
-            try:
-                accounts.reset_password(username, request.form["answer"], new_password())
+        web_session.check_csrf()
+        try:
+            question = accounts.security_question(username)
+            if "answer" in request.form:
+                accounts.reset_password(username, request.form["answer"], web_session.new_password())
                 return redirect(url_for("login", reset=1, next=portfolio_sso.safe_next(request.form.get("next"))))
-            except AccountError as e:
-                error = str(e)
-    question = accounts.security_question(username) if username else None
-    if username and question is None:
-        error = NO_ACCOUNT
+        except AccountError as e:
+            error = str(e)
     return render_template("account/reset.html", page="account", error=error, username=username if question else "",
                            question=question, next=request.values.get("next", ""))
 
 
 @app.post("/account/logout")
 def logout():
-    check_csrf()
-    session.clear()
-    g.pop("user_id", None)
+    web_session.check_csrf()
+    login.log_out()
     return redirect(url_for("home"))
 
 
@@ -304,12 +240,13 @@ def sso_authorize():
     callback = sso_callback_url(app_id)
     if callback is None or request.args.get(portfolio_sso.RETURN_PARAM, "") != callback:
         abort(400)
-    user_id = current_user()
-    if user_id is None:
+    account = login.account()
+    if account is None:
         return redirect(url_for("login", next=request.full_path))
-    token = portfolio_sso.issue(SSO_KEY, app_id, user_id, session["username"])
+    state = request.args.get(portfolio_sso.STATE_PARAM, "")
+    token = portfolio_sso.issue(SSO_KEY, app_id, account.id, account.username, state)
     response = make_response(render_template("account/sso.html", page="account", return_url=callback, token=token,
-                                             state=request.args.get(portfolio_sso.STATE_PARAM, "")))
+                                             state=state))
     response.headers["Cache-Control"] = "no-store"
     return response
 

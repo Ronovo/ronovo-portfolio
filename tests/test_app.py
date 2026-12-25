@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from conftest import PASSWORD, QUESTION, SSO_KEY, csrf, log_in, portfolio, register
 from data import SITE
 from ronovo_portfolio_auth import portfolio_sso
+from ronovo_portfolio_auth.accounts import PASSWORD_RULE, USERNAME_RULE
 from ronovo_portfolio_auth.login_limiter import MAX_FAILURES
 from ronovo_portfolio_auth.security_questions import MAX_RESET_FAILURES
 
@@ -149,11 +150,6 @@ def test_register_rejects_bad_usernames(client, name):
     assert b"Usernames are 3-20" in register(client, name).data
 
 
-def test_usernames_cannot_end_in_a_newline():
-    with pytest.raises(portfolio.AccountError):
-        portfolio.accounts.register("trailing\n", PASSWORD, QUESTION, "blue")
-
-
 def test_register_rejects_taken_username_and_mismatched_passwords(client, username):
     register(client, username)
     other = portfolio.app.test_client()
@@ -222,9 +218,9 @@ def test_a_reset_goes_back_to_where_the_login_started(client, username, target, 
 
 def test_account_ids_are_never_reused(username):
     first = portfolio.accounts.register(username, PASSWORD, QUESTION, "blue")
-    with sqlite3.connect(portfolio.accounts.path) as db:
-        db.execute("DELETE FROM users WHERE id = ?", (first,))
-    assert portfolio.accounts.register(username, PASSWORD, QUESTION, "blue") > first
+    with sqlite3.connect(portfolio.DATA_DIR / "accounts.db") as db:
+        db.execute("DELETE FROM users WHERE id = ?", (first.id,))
+    assert portfolio.accounts.register(username, PASSWORD, QUESTION, "blue").id > first.id
 
 
 def test_reset_says_when_there_is_no_such_account(client):
@@ -247,7 +243,7 @@ def test_logout_needs_the_csrf_token(client, username):
 
 def test_a_deleted_account_is_logged_out(client, username):
     register(client, username)
-    with sqlite3.connect(portfolio.accounts.path) as db:
+    with sqlite3.connect(portfolio.DATA_DIR / "accounts.db") as db:
         db.execute("DELETE FROM users WHERE username = ?", (username,))
     assert client.get("/account").status_code == 302
     assert client.get("/api/site").get_json()["account"] is None
@@ -299,7 +295,7 @@ def test_authorize_posts_a_token_to_the_app(client, username):
     token = page.split('name="token" value="', 1)[1].split('"', 1)[0]
     claims = jwt.decode(token, SSO_KEY.public_key(), algorithms=["RS256"], audience="osrs-tracker",
                         issuer=portfolio_sso.ISSUER)
-    assert claims["name"] == username
+    assert (claims["name"], claims["state"]) == (username, "s1")
     assert claims["exp"] - claims["iat"] == portfolio_sso.TOKEN_SECONDS
 
 
@@ -366,19 +362,21 @@ def test_a_reset_starts_by_asking_for_the_username(client):
     assert b'name="answer"' not in page
 
 
-def test_register_needs_a_long_password_and_a_listed_question(client, username):
-    assert b"Passwords need at least 8 characters" in register(client, username, password="short").data
+def test_the_pages_that_set_a_password_state_the_rule_before_it_is_typed(client, username):
+    register(portfolio.app.test_client(), username)
+    page = client.get("/account/register").get_data(as_text=True)
+    assert USERNAME_RULE in page and PASSWORD_RULE in page
+    step_two = client.post("/account/reset", data={"csrf_token": csrf(client), "username": username})
+    assert PASSWORD_RULE in step_two.get_data(as_text=True)
+    assert PASSWORD_RULE not in client.get("/account/login").get_data(as_text=True)
+
+
+def test_register_refuses_a_password_the_rule_does_not_allow_and_an_unlisted_question(client, username):
+    refusal = f'<p class="error">{PASSWORD_RULE}</p>'
+    for password in ("short!", "nosymbols"):
+        assert refusal in register(client, username, password=password).get_data(as_text=True)
     assert b"Pick a security question." in register(client, username, question="Favorite color?").data
     assert client.get("/account").status_code == 302
-
-
-def test_the_secret_key_is_made_once_and_kept(monkeypatch, tmp_path):
-    monkeypatch.delenv("PORTFOLIO_SECRET_KEY")
-    monkeypatch.setattr(portfolio, "DATA_DIR", tmp_path)
-    key = portfolio.load_secret_key()
-    assert len(key) == 64
-    assert portfolio.load_secret_key() == key
-    assert (tmp_path / "secret_key").read_text().strip() == key
 
 
 def test_the_site_will_not_start_without_the_built_front_end(monkeypatch):
@@ -402,7 +400,7 @@ def test_about_pages_only_link_to_pages_that_exist(client, slug):
 def test_sso_prints_a_working_key_pair(capsys):
     runpy.run_path(str(portfolio.ROOT / "sso.py"), run_name="__main__")
     private, public = (line.split("=", 1)[1] for line in capsys.readouterr().out.splitlines())
-    token = portfolio_sso.issue(portfolio_sso.load_private_key(private), "casino", 1, "player")
+    token = portfolio_sso.issue(portfolio_sso.load_private_key(private), "casino", 1, "player", "state")
     claims = jwt.decode(token, load_der_public_key(base64.b64decode(public)), algorithms=["RS256"],
                         audience="casino", issuer=portfolio_sso.ISSUER)
     assert claims["name"] == "player"

@@ -35,7 +35,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt gunicorn==23.0.0 \
     && useradd --create-home --uid 1000 portfolio
 
-COPY app.py accounts.py data.py sso.py ./
+COPY app.py data.py sso.py ./
 COPY templates templates
 COPY static static
 COPY pages pages

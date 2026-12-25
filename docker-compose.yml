@@ -78,9 +78,6 @@ services:
   space-online:
     <<: *hardening
     build: https://github.com/Ronovo/online-space-station.git#main
-    # Its own cookie name, so it does not clash with gunsystem's Flask "session" cookie on the same host.
-    command: ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "8",
-              "space_online.webapp:create_app({'SESSION_COOKIE_NAME': 'space_online_session'})"]
     environment:
       <<: [*portfolio-sso, *no-git-sync, *flask-proxy]
       SPACE_ONLINE_SECRET_KEY: ${SPACE_ONLINE_SECRET_KEY:?set SPACE_ONLINE_SECRET_KEY in .env}

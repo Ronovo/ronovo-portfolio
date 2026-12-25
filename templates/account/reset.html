@@ -11,6 +11,7 @@
 {% include "account/_answer_field.html" %}
     <label>New password <input type="password" name="password" autocomplete="new-password" required></label>
     <label>Confirm new password <input type="password" name="confirm_password" autocomplete="new-password" required></label>
+    <p>{{ PASSWORD_RULE }}</p>
     <button>Reset password</button>
     {% else %}
     <label>Username <input name="username" autocomplete="username" required></label>

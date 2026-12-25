@@ -4,11 +4,12 @@ The portfolio site, and the portfolio account every app logs in with.
 
 ## Portfolio accounts
 
-- Register with a username, a password and a security question. **Forgot password?** resets the password with
+- Register with a username (3-20 letters, numbers, `_` or `-`), a password (8-128 characters with at least one
+  symbol) and a security question. **Forgot password?** resets the password with
   the answer; five wrong answers lock resets for 15 minutes. A question can't be changed once it is set.
 - Five wrong passwords in a row lock a username's logins for a minute. The count is kept in memory, which is why
   the image runs one gunicorn worker: each extra worker would count on its own. A password reset logs the account
-  out of every other browser. A login lasts 7 days.
+  out of every other browser. A login lasts 30 days.
 - Usernames are public: register says when one is taken, and **Forgot password?** says when there is no such
   account. At most 20 accounts can be made in any 10 minutes.
 - An app's portfolio login sends the browser to `/sso/authorize`. The portfolio has you log in if needed,
@@ -16,14 +17,14 @@ The portfolio site, and the portfolio account every app logs in with.
   only ever sent to `/sso/callback` on that app's address: `https://<subdomain>.<PORTFOLIO_APP_DOMAIN>/` from its
   link in `data.py`, or that link's port on the host serving this site when `PORTFOLIO_APP_DOMAIN` is unset.
   The token carries `iss` (`portfolio`), `aud` (the app's id), `sub` (the account id), `name` (the username) and a
-  5-minute `exp`.
+  5-minute `exp`, and the `state` the app sent, which ties the token to the browser that asked for it.
 - `/sso/me` tells an app's page which portfolio account the browser is logged in to (`{"username": ...}`, or
   `null`). Only pages served from an app's address may read it, with the browser's login cookie.
 - Tokens are signed with `PORTFOLIO_SSO_PRIVATE_KEY`, which only the portfolio has. Apps check them with
   `PORTFOLIO_SSO_PUBLIC_KEY`, so an app can check a token but never make one.
 - Each app keeps its own data, tied to the portfolio account. The first portfolio login in an app asks whether to
   link an account the player already has there, by logging in to it once, or to make a new one.
-- The Python apps get portfolio login, security questions and the login lock from the shared
+- The Python apps get accounts, logins, portfolio login and security questions from the shared
   [ronovo-portfolio-auth](https://github.com/Ronovo/ronovo-portfolio-auth) package, pinned in each `requirements.txt`.
   The portfolio issues its tokens with the same package, so both sides of the token are written in one place.
 - `security-questions.json` is the master list of security questions. The package, the RuneScape Tracker and GM
